@@ -5,6 +5,7 @@ on:
       - master
     paths-ignore:
       - .gitignore
+      - AGENTS.md
       - README.md
       - nvchecker-email-logo.svg
       - Jenkinsfile
@@ -19,24 +20,44 @@ on:
         required: true
       trigger:
         type: string
+      no_cache:
+        description: 'Build without registry cache'
+        type: boolean
+        required: false
+        default: false
 jobs:
   docker:
     if: github.event.inputs.tags != 'test'
     runs-on: ubuntu-latest
+    permissions:
+      packages: write
     steps:
       - name: Get nvchecker version via Alpine container
         id: nvc_ver
         run: |
-          docker run --rm alpine:latest sh -c "apk add --no-cache --quiet nvchecker >/dev/null 2>&1 && apk info nvchecker | head -n 1 | cut -d - -f 2 | tr -d '\n'" \
+          docker run --rm alpine:latest sh -c "apk update --no-progress --quiet >/dev/null 2>&1 && apk info nvchecker | head -n 1 | cut -d - -f 2 | tr -d '\n'" \
             | xargs -I {} printf 'nvcVersion=%s\n' "{}" >> "$GITHUB_OUTPUT"
       - name: Build Arguments
         id: get_arg
         run: |
           nvcVersion="${{ steps.nvc_ver.outputs.nvcVersion }}"
-          printf 'dateTime=%(%Y-%m-%dT%H:%M:%S%z)T\n' >> $GITHUB_OUTPUT
+          printf 'dateTime=%s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
           printf 'nvcRevision=%s\n' "$(git ls-remote -t 'https://github.com/lilydjwg/nvchecker.git' "v${nvcVersion}" | cut -f 1)" >> $GITHUB_OUTPUT
           printf 'nvcVersion=%s\n' "${nvcVersion}" >> $GITHUB_OUTPUT
           printf 'baseDigest=%s\n' "$(docker image pull alpine:latest | grep -i digest | cut -d ' ' -f 2)" >> $GITHUB_OUTPUT
+      - name: Docker Metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          flavor: latest=false
+          images: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.imageNAME }}
+            ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{major}},value=${{ steps.get_arg.outputs.nvcVersion }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.get_arg.outputs.nvcVersion }}
+            type=semver,pattern={{version}},value=${{ steps.get_arg.outputs.nvcVersion }}
+            type=raw,value=${{ env.latestTAG }}
       - name: Info
         run: |
           printf '<<<<<<<<< BUILD ARGUMENTS >>>>>>>>>\n'
@@ -44,6 +65,8 @@ jobs:
           printf 'nvchecker Version:\t%s\n' "${{ steps.get_arg.outputs.nvcVersion }}"
           printf 'nvchecker Revision:\t%s\n' "${{ steps.get_arg.outputs.nvcRevision }}"
           printf 'Base Image Digest:\t%s\n' "${{ steps.get_arg.outputs.baseDigest }}"
+          printf '\n<<<<<<<<< GENERATED TAGS >>>>>>>>>\n'
+          printf '%s\n' "${{ steps.meta.outputs.tags }}"
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
       - name: Set up Docker Buildx
@@ -62,19 +85,25 @@ jobs:
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
+          annotations: |
+            ${{ env.commonANNOTATIONS }}
+            index,manifest:org.opencontainers.image.base.digest=${{ steps.get_arg.outputs.baseDigest }}
+            index,manifest:org.opencontainers.image.base.name=docker.io/library/alpine:latest
+            index,manifest:org.opencontainers.image.created=${{ steps.get_arg.outputs.dateTime }}
+            index,manifest:org.opencontainers.image.description=new version checker (nvchecker) checks whether a new version of a software has been released and then notifies you by e-mail
+            index,manifest:org.opencontainers.image.revision=${{ steps.get_arg.outputs.nvcRevision }}
+            index,manifest:org.opencontainers.image.version=${{ steps.get_arg.outputs.nvcVersion }}
           build-args: |
             dateTime=${{ steps.get_arg.outputs.dateTime }}
             nvcRevision=${{ steps.get_arg.outputs.nvcRevision }}
             nvcVersion=${{ steps.get_arg.outputs.nvcVersion }}
             baseDigest=${{ steps.get_arg.outputs.baseDigest }}
-          no-cache: true
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:latest
+          cache-to: type=inline
+          no-cache: ${{ inputs.no_cache || false }}
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.imageNAME }}:${{ steps.get_arg.outputs.nvcVersion }}
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.imageNAME }}:${{ env.latestTAG }}
-            ghcr.io/${{ github.repository }}:${{ steps.get_arg.outputs.nvcVersion }}
-            ghcr.io/${{ github.repository }}:${{ env.latestTAG }}
+          tags: ${{ steps.meta.outputs.tags }}
       - name: Send mail
         if: github.event_name == 'workflow_dispatch'
         uses: dawidd6/action-send-mail@v25
@@ -107,3 +136,10 @@ jobs:
     env:
       imageNAME: nvchecker-email
       latestTAG: latest
+      commonANNOTATIONS: |-
+        index,manifest:org.opencontainers.image.authors=A. Hemmerle <github.com/lapicidae>
+        index,manifest:org.opencontainers.image.documentation=https://github.com/lapicidae/nvchecker-email/blob/master/README.md
+        index,manifest:org.opencontainers.image.licenses=MIT AND GPL-2.0-or-later AND GPL-3.0-or-later
+        index,manifest:org.opencontainers.image.source=https://github.com/lapicidae/nvchecker-email
+        index,manifest:org.opencontainers.image.title=nvchecker email
+        index,manifest:org.opencontainers.image.url=https://github.com/lapicidae/nvchecker-email/blob/master/README.md
