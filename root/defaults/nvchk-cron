@@ -1,2 +1,2 @@
-0 1 * * * /usr/local/bin/cron_run -c nvchecker-email
-*/5 * * * * /usr/local/bin/conf_watch
+0 1 * * * flock /tmp/nvchecker.lock /usr/local/bin/cron_run -c nvchecker-email
+*/5 * * * * flock -n /tmp/nvchecker.lock /usr/local/bin/conf_watch

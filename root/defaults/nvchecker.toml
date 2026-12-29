@@ -24,7 +24,7 @@ cmd = '''wget -qO- http://dl.google.com/linux/chrome/rpm/stable/x86_64/repodata/
 source = "github"
 github = "lilydjwg/nvchecker"
 
-[ssed]
+[sed]
 source = "regex"
-regex = 'sed-(\d+\.\d+)\.tar.gz'
-url = "http://sed.sourceforge.net/grabbag/ssed/"
+regex = 'sed-(\d+\.\d+)\.tar\.xz'
+url = "https://ftp.gnu.org/gnu/sed/"
