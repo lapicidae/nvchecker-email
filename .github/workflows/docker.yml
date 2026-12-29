@@ -41,10 +41,16 @@ jobs:
         id: get_arg
         run: |
           nvcVersion="${{ steps.nvc_ver.outputs.nvcVersion }}"
+          if [[ "${nvcVersion}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            nvcSemver="${nvcVersion}.0"
+          else
+            nvcSemver="${nvcVersion}"
+          fi
           printf 'dateTime=%s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
-          printf 'nvcRevision=%s\n' "$(git ls-remote -t 'https://github.com/lilydjwg/nvchecker.git' "v${nvcVersion}" | cut -f 1)" >> $GITHUB_OUTPUT
-          printf 'nvcVersion=%s\n' "${nvcVersion}" >> $GITHUB_OUTPUT
-          printf 'baseDigest=%s\n' "$(docker image pull alpine:latest | grep -i digest | cut -d ' ' -f 2)" >> $GITHUB_OUTPUT
+          printf 'nvcRevision=%s\n' "$(git ls-remote -t 'https://github.com/lilydjwg/nvchecker.git' "v${nvcVersion}" | cut -f 1)" >> "$GITHUB_OUTPUT"
+          printf 'nvcVersion=%s\n' "${nvcVersion}" >> "$GITHUB_OUTPUT"
+          printf 'nvcSemver=%s\n' "${nvcSemver}" >> "$GITHUB_OUTPUT"
+          printf 'baseDigest=%s\n' "$(docker image pull alpine:latest | grep -i digest | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
       - name: Docker Metadata
         id: meta
         uses: docker/metadata-action@v6
@@ -54,9 +60,9 @@ jobs:
             ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.imageNAME }}
             ghcr.io/${{ github.repository }}
           tags: |
-            type=semver,pattern={{major}},value=${{ steps.get_arg.outputs.nvcVersion }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.get_arg.outputs.nvcVersion }}
-            type=semver,pattern={{version}},value=${{ steps.get_arg.outputs.nvcVersion }}
+            type=semver,pattern={{major}},value=${{ steps.get_arg.outputs.nvcSemver }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.get_arg.outputs.nvcSemver }}
+            type=semver,pattern={{version}},value=${{ steps.get_arg.outputs.nvcSemver }}
             type=raw,value=${{ env.latestTAG }}
       - name: Info
         run: |
