@@ -156,6 +156,20 @@ docker exec -it -u nvchk nvchecker-email nvchecker-email --testmail
 docker run -it --rm -v "/path/to/config:/nvchecker" ghcr.io/lapicidae/nvchecker-email:latest /bin/bash -c 'nvchecker-email --testmail'
 ```
 
+## Standalone Usage (without Docker)
+
+The [`nvchecker-email`](root/usr/local/bin/nvchecker-email) script can also be used standalone on any POSIX host (Linux/macOS/WSL) with Python 3.11+, `nvchecker`, and `platformdirs` installed.
+
+Outside the container, it looks for `nvchecker.toml` and `email.toml` in `NVCHECKER_CONF_DIR` (if set) or falls back to the standard user config directory (`~/.config/nvchecker/`). Paths can also be passed explicitly via `-c`/`--file` and `-m`/`--emailfile`:
+
+```bash
+# Test email configuration
+./nvchecker-email --testmail
+
+# Run check, send email on updates, and mark versions as updated
+./nvchecker-email --update
+```
+
 ## Note
 
 Take a look at [crontab guru](https://crontab.guru/) for help with cron schedule expressions.
