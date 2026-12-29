@@ -1,78 +1,97 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) A. Hemmerle <https://github.com/lapicidae/nvchecker-email>
 #
-# based on MIT licensed nvchecker-notify
-# https://github.com/lilydjwg/nvchecker/blob/scripts/nvchecker-notify
+# Inspired by the MIT-licensed nvchecker-notify:
+# https://github.com/lilydjwg/nvchecker/blob/master/scripts/nvchecker-notify
 #
+"""Wrapper to run nvchecker and send email notifications for available updates."""
 
-"""
-A simple wrapper to send email notifications while running nvchecker.
-"""
-
-import os
-import subprocess
+import argparse
+import datetime
 import json
-import traceback
+import logging
+import os
+import smtplib
+import socket
+import subprocess
+import sys
+from email.message import EmailMessage
+from email.utils import formatdate
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import platformdirs
 
-# Logging
-import logging
+if TYPE_CHECKING:
+    import tomli as tomllib
+else:
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
 
 logging.basicConfig(
     level=logging.ERROR, format="%(asctime)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
 
-
-def get_default_config() -> str:
-    """
-    Retrieve the default configuration file path for nvchecker.
-
-    This function constructs the default path for the nvchecker configuration
-    file using the user configuration directory provided by platformdirs.
-
-    Returns:
-        str: The path to the default nvchecker configuration file.
-    """
-    confdir = platformdirs.user_config_dir(appname="nvchecker")
-    file = os.path.join(confdir, "nvchecker.toml")
-    logger.debug(f"Default config file path: {file}")
-    return file
+HEAD_ART = (
+    "                _               _\n"
+    "               | |             | |\n"
+    " _ ____   _____| |__   ___  ___| | _____ _ __\n"
+    "| '_ \\ \\ / / __| '_ \\ / _ \\/ __| |/ / _ \\ '__|\n"
+    "| | | \\ V / (__| | | |  __/ (__|   <  __/ |\n"
+    "|_| |_|\\_/ \\___|_| |_|\\___|\\___|_|\\_\\___|_|\n"
+    "\n"
+)
 
 
-def get_default_emailconf() -> str:
-    """
-    Retrieve the default email configuration file path.
-
-    This function constructs the default path for the email configuration
-    file using the user configuration directory provided by platformdirs.
+def is_debug_env_enabled() -> bool:
+    """Check whether the DEBUG environment variable enables verbose logging.
 
     Returns:
-        str: The path to the default email configuration file.
+        True if DEBUG is set to a truthy value ("true", "1", "yes").
     """
-    confdir = platformdirs.user_config_dir(appname="nvchecker")
-    file = os.path.join(confdir, "email.toml")
-    logger.debug(f"Default email config file path: {file}")
-    return file
+    debug_env = os.environ.get("DEBUG", "")
+    return debug_env.lower() in ("true", "1", "yes")
 
 
-def get_args():
-    """
-    Parse and return command-line arguments.
+def get_config_dir() -> Path:
+    """Determine the default configuration directory for nvchecker-email.
 
-    Uses argparse to parse command-line options and arguments relevant to the
-    nvchecker notification wrapper.
+    Precedence:
+        1. ``NVCHECKER_CONF_DIR`` environment variable, if set.
+        2. ``/nvchecker``, if it exists as a directory.
+        3. ``platformdirs.user_config_dir("nvchecker")`` fallback.
 
     Returns:
-        argparse.Namespace: The parsed command-line arguments.
+        Path to the configuration directory.
     """
-    import argparse
+    env_conf_dir = os.environ.get("NVCHECKER_CONF_DIR")
+    if env_conf_dir:
+        return Path(env_conf_dir).expanduser()
+    container_dir = Path("/nvchecker")
+    if container_dir.is_dir():
+        return container_dir
+    return Path(platformdirs.user_config_dir(appname="nvchecker"))
+
+
+def get_args() -> argparse.Namespace:
+    """Parse and return command-line arguments.
+
+    Returns:
+        Parsed command-line arguments namespace.
+    """
+    conf_dir = get_config_dir()
+    default_config = str(conf_dir / "nvchecker.toml")
+    default_emailconf = str(conf_dir / "email.toml")
+    logger.debug(f"Default config file path: {default_config}")
+    logger.debug(f"Default email config file path: {default_emailconf}")
 
     parser = argparse.ArgumentParser(
         description="send e-mail for available updates after running nvchecker"
     )
-    default_config = get_default_config()
     parser.add_argument(
         "-c",
         "--file",
@@ -81,7 +100,6 @@ def get_args():
         default=default_config,
         help=f"software version configuration file [default: {default_config}]",
     )
-    default_emailconf = get_default_emailconf()
     parser.add_argument(
         "-m",
         "--emailfile",
@@ -129,287 +147,282 @@ def get_args():
     return args
 
 
-def send_mail(*message):
-    """
-    Send an email with the provided content.
-
-    The email configuration is loaded from a TOML file specified via command-line
-    arguments. The email message is constructed with an ASCII art header and a
-    timestamp. Various SMTP and network errors are caught and logged appropriately.
+def send_mail(emailfile: str, message: str) -> bool:
+    """Send an email notification using settings from a TOML configuration file.
 
     Args:
-        *message: Variable length argument list representing parts of the email content.
+        emailfile: Path to the email TOML configuration file.
+        message: Plain-text notification body content.
+
+    Returns:
+        True if the email was sent successfully, False otherwise.
     """
-    if TYPE_CHECKING:
-        import tomli as tomllib
-    else:
-        try:
-            import tomllib
-        except ModuleNotFoundError:
-            import tomli as tomllib
-
-    import datetime
-    import smtplib
-    import socket
-
-    # Read email configuration from file
-    args = get_args()
-    mailConf = args.emailfile
-    logger.debug(f"Loading email config from: {mailConf}")
+    logger.debug(f"Loading email config from: {emailfile}")
+    show_tb = logger.isEnabledFor(logging.DEBUG)
 
     try:
-        with open(mailConf, "rb") as f:
+        with open(emailfile, "rb") as f:
             config = tomllib.load(f)
-            smtp_host = config.get("SMTP", {}).get("host", "test@example.com")
-            smtp_port = config.get("SMTP", {}).get("port", 25)
-            smtp_ssl = config.get("SMTP", {}).get("ssl", False)
-            smtp_starttls = config.get("SMTP", {}).get("starttls", False)
-            smtp_timeout = config.get("SMTP", {}).get("timeout", 15)
-            auth_user = config.get("AUTH", {}).get("user", "user@example.com")
-            auth_password = config.get("AUTH", {}).get("password", "PaSsWoRd")
-            addr_from = config.get("ADDR", {}).get("from", "sender@example.com")
-            addr_to = config.get("ADDR", {}).get("to", "receiver@example.com")
-            logger.debug(
-                f"Email config loaded: SMTP={smtp_host}:{smtp_port}, SSL={smtp_ssl}, StartTLS={smtp_starttls}, Auth={auth_user}"
-            )
+    except FileNotFoundError:
+        logger.error(f"Email configuration file not found: {emailfile}", exc_info=show_tb)
+        return False
     except tomllib.TOMLDecodeError as e:
-        logger.error(f"Error loading email configuration: {e}")
-        logger.debug(traceback.format_exc())
-        if args.failures:
-            exit(3)
-        else:
-            exit(1)
+        logger.error(
+            f"Invalid TOML in email configuration '{emailfile}': {e}",
+            exc_info=show_tb,
+        )
+        return False
+    except OSError as e:
+        logger.error(
+            f"Error reading email configuration '{emailfile}': {e}",
+            exc_info=show_tb,
+        )
+        return False
 
-    # Check configuration consistency
-    if smtp_ssl and smtp_starttls is True:
+    smtp_cfg = config.get("SMTP", {})
+    auth_cfg = config.get("AUTH", {})
+    addr_cfg = config.get("ADDR", {})
+
+    smtp_host = smtp_cfg.get("host", "")
+    smtp_port = smtp_cfg.get("port", 25)
+    smtp_ssl = bool(smtp_cfg.get("ssl", False))
+    smtp_starttls = bool(smtp_cfg.get("starttls", False))
+    smtp_timeout = smtp_cfg.get("timeout", 15)
+    auth_user = auth_cfg.get("user", "")
+    auth_password = auth_cfg.get("password", "")
+    addr_from = addr_cfg.get("from", "")
+    addr_to = addr_cfg.get("to", "")
+
+    logger.debug(
+        f"Email config loaded: SMTP={smtp_host}:{smtp_port}, SSL={smtp_ssl}, "
+        f"StartTLS={smtp_starttls}, Timeout={smtp_timeout}s, "
+        f"Auth={auth_user or 'none'}, From={addr_from}, To={addr_to}"
+    )
+
+    missing_fields = [
+        name
+        for name, value in (
+            ("SMTP.host", smtp_host),
+            ("ADDR.from", addr_from),
+            ("ADDR.to", addr_to),
+        )
+        if not value
+    ]
+    if missing_fields:
+        logger.error(
+            f"Missing required field(s) in email configuration '{emailfile}': "
+            f"{', '.join(missing_fields)}"
+        )
+        return False
+
+    if smtp_ssl and smtp_starttls:
         logger.warning("ssl and starttls are both set to true, ssl is preferred")
 
-    # Construct email content with ASCII art header and timestamp
-    now_dateTime = datetime.datetime.now().strftime("%c")
+    now_str = datetime.datetime.now().strftime("%c")
+    email_msg = EmailMessage()
+    email_msg["Subject"] = f"nvchecker [{now_str}]"
+    email_msg["From"] = addr_from
+    email_msg["To"] = addr_to
+    email_msg["Date"] = formatdate(localtime=True)
+    email_msg.set_content(f"{HEAD_ART}{now_str}\n{message}", charset="utf-8")
 
-    headart = []
-    headart.append("                _               _")
-    headart.append("               | |             | |")
-    headart.append(" _ ____   _____| |__   ___  ___| | _____ _ __")
-    headart.append("| '_ \\ \\ / / __| '_ \\ / _ \\/ __| |/ / _ \\ '__|")
-    headart.append("| | | \\ V / (__| | | |  __/ (__|   <  __/ |")
-    headart.append("|_| |_|\\_/ \\___|_| |_|\\___|\\___|_|\\_\\___|_|")
-    headart.append("\n")
-
-    content = "\n".join(headart) + now_dateTime + "\n" + "".join(str(i) for i in message)
-
-    mail = None
-
+    mail: smtplib.SMTP | None = None
     try:
-        # Set up SMTP connection to SMTP server
         logger.debug(f"Attempting to connect to SMTP server: {smtp_host}:{smtp_port}")
-        if smtp_ssl is True:
+        if smtp_ssl:
             mail = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=smtp_timeout)
         else:
             mail = smtplib.SMTP(smtp_host, smtp_port, timeout=smtp_timeout)
 
-        # Identify yourself to the SMTP server
+        if show_tb:
+            mail.set_debuglevel(1)
+
         mail.ehlo()
         logger.debug("SMTP EHLO successful.")
 
-        # Start TLS encryption if configured and not already using SSL
-        if smtp_starttls is True and smtp_ssl is not True:
+        if smtp_starttls and not smtp_ssl:
             mail.starttls()
             logger.debug("SMTP StartTLS successful.")
 
-        # Authenticate with the SMTP server
-        mail.login(auth_user, auth_password)
-        logger.debug("SMTP login successful.")
-
-        # Email details
-        subject = f"nvchecker [{now_dateTime}]"
-
-        # Construct email message with headers
-        header = f"To: {addr_to}\nFrom: {addr_from}\nSubject: {subject}\n\n"
-        content = header + content
-
-        # Send the email
-        logger.debug(f"Sending email to: {addr_to}")
-        mail.sendmail(addr_from, addr_to, content)
-        logger.debug("Email sent successfully.")
-
-    except (
-        smtplib.SMTPConnectError,
-        socket.gaierror,
-        OSError,
-    ) as e:  # Catch connection errors
-        logger.error(f"Connection error: {e}")
-        logger.debug(traceback.format_exc())
-
-    except smtplib.SMTPAuthenticationError as e:
-        logger.error(f"SMTP Authentication Error: {e}")
-        logger.debug(traceback.format_exc())
-    except smtplib.SMTPServerDisconnected as e:
-        logger.error(f"SMTP Server Disconnected: {e}")
-        logger.debug(traceback.format_exc())
-    except smtplib.SMTPException as e:  # Catch other SMTP errors
-        logger.error(f"SMTP Error: {e}")
-        logger.debug(traceback.format_exc())
-    except Exception as e:  # Catch all other exceptions
-        logger.error(f"Email Error: {e}")
-        logger.debug(traceback.format_exc())
-        if args.failures:
-            exit(3)
+        if auth_user:
+            mail.login(auth_user, auth_password)
+            logger.debug("SMTP login successful.")
         else:
-            exit(1)
+            logger.debug("No SMTP auth user configured; skipping SMTP login.")
 
+        logger.debug(f"Sending email to: {addr_to}")
+        mail.send_message(email_msg)
+        logger.debug("Email sent successfully.")
+        return True
+    except (smtplib.SMTPConnectError, socket.gaierror, OSError) as e:
+        logger.error(
+            f"Connection error ({smtp_host}:{smtp_port}): {e}", exc_info=show_tb
+        )
+        return False
+    except smtplib.SMTPAuthenticationError as e:
+        logger.error(
+            f"SMTP authentication error for user '{auth_user}': {e}", exc_info=show_tb
+        )
+        return False
+    except smtplib.SMTPServerDisconnected as e:
+        logger.error(
+            f"SMTP server disconnected ({smtp_host}:{smtp_port}): {e}",
+            exc_info=show_tb,
+        )
+        return False
+    except smtplib.SMTPException as e:
+        logger.error(f"SMTP error: {e}", exc_info=show_tb)
+        return False
     finally:
-        if mail:  # Close connection only if it was established
-            mail.quit()
-            logger.debug("SMTP connection closed.")
+        if mail is not None:
+            try:
+                mail.quit()
+                logger.debug("SMTP connection closed.")
+            except (smtplib.SMTPException, OSError):
+                pass
 
 
-def main():
+def run_nvchecker(args: argparse.Namespace) -> list[str]:
+    """Run nvchecker and collect formatted update messages from its JSON log.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        List of update message strings reported by nvchecker.
+
+    Raises:
+        subprocess.CalledProcessError: If nvchecker exits with a non-zero code.
+        OSError: If spawning nvchecker or creating the IPC pipe fails.
     """
-    Execute the main program logic.
+    logger.debug("Executing nvchecker to check for updates.")
+    updates: list[str] = []
+    rfd: int | None = None
+    wfd: int | None = None
+    try:
+        rfd, wfd = os.pipe()
+        cmd = [
+            "nvchecker",
+            "--logger",
+            "both",
+            "--json-log-fd",
+            str(wfd),
+            "-c",
+            args.file,
+        ]
+        if args.keyfile:
+            cmd.extend(["-k", args.keyfile])
+        if args.tries:
+            cmd.extend(["-t", str(args.tries)])
+        if args.failures:
+            cmd.append("--failures")
 
-    This function parses command-line arguments, runs the nvchecker tool to check for
-    updates, processes its output, and sends email notifications if updates are found
-    or if a test email is requested. Additionally, it optionally marks all versions as
-    updated using the nvtake command.
-    """
-    logger.debug("Starting main function execution.")
+        logger.debug(f"Running nvchecker with command: {' '.join(cmd)}")
+        process = subprocess.Popen(cmd, pass_fds=(wfd,))
+        logger.debug("nvchecker process started.")
+        os.close(wfd)
+        wfd = None
+
+        reader_fd = rfd
+        rfd = None
+        with os.fdopen(reader_fd) as output:
+            for line in output:
+                try:
+                    entry = json.loads(line)
+                    logger.debug(f"Received JSON output: {entry}")
+                    event = entry.get("event")
+                    if event == "updated":
+                        update_message = (
+                            "{name}: updated from {old_version} to {version}".format(
+                                **entry
+                            )
+                        )
+                        updates.append(update_message)
+                        logger.debug(f"Update detected: {update_message}")
+                    elif event == "error":
+                        logger.error(
+                            f"nvchecker error ({entry.get('name', 'unknown')}): "
+                            f"{entry.get('error') or entry.get('message')}"
+                        )
+                except (json.JSONDecodeError, KeyError) as e:
+                    logger.error(f"Error parsing JSON output line: {line!r} - {e}")
+
+        ret = process.wait()
+        logger.debug(f"nvchecker process completed with exit code: {ret}")
+        if ret != 0:
+            raise subprocess.CalledProcessError(ret, cmd)
+        return updates
+    finally:
+        if wfd is not None:
+            os.close(wfd)
+        if rfd is not None:
+            os.close(rfd)
+
+
+def main() -> None:
+    """Execute the nvchecker-email CLI workflow."""
+    debug_from_env = is_debug_env_enabled()
+    if debug_from_env:
+        logger.setLevel(logging.DEBUG)
+
     args = get_args()
-    logger.debug("Command-line arguments have been parsed.")
-
-    # Activate debug mode if requested by command-line or environment variable
-    debug_env = os.environ.get("DEBUG")
-    if args.debug or (debug_env and debug_env.lower() in ("true", "1", "yes")):
+    if args.debug or debug_from_env:
         logger.setLevel(logging.DEBUG)
         logger.debug(
             "Debug mode activated based on command-line argument or environment variable."
         )
-    else:
-        logger.debug("Debug mode not activated.")
 
-    updates = []
+    logger.debug("Starting nvchecker-email.")
+    show_tb = logger.isEnabledFor(logging.DEBUG)
+    exit_code = 3 if args.failures else 1
 
-    if not args.testmail:
-        logger.debug("Executing nvchecker to check for updates.")
+    if args.testmail:
+        logger.debug("Test mail mode enabled; sending test email.")
+        if not send_mail(
+            args.emailfile, "\nTest fast, fail fast, adjust fast.\nTom Peters"
+        ):
+            sys.exit(exit_code)
+        logger.debug("Completed nvchecker-email.")
+        return
+
+    try:
+        updates = run_nvchecker(args)
+    except subprocess.CalledProcessError as e:
+        logger.error(f"Error running nvchecker: {e}", exc_info=show_tb)
+        logger.error(f"Command: {e.cmd}")
+        logger.error(f"Return code: {e.returncode}")
+        sys.exit(exit_code)
+    except OSError as e:
+        logger.error(f"Failed to start nvchecker: {e}", exc_info=show_tb)
+        sys.exit(exit_code)
+
+    if not updates:
+        logger.debug("No updates detected; no email will be sent.")
+        logger.debug("Completed nvchecker-email.")
+        return
+
+    logger.debug("Updates found. Sending email notification.")
+    if not send_mail(args.emailfile, "\n".join(updates)):
+        logger.error("Aborting nvtake because email delivery failed.")
+        sys.exit(exit_code)
+
+    if args.update:
+        logger.debug("Update flag set. Running nvtake to mark updates as applied.")
+        cmd_take = ["nvtake", "--file", args.file, "--all"]
+        logger.debug(f"Running nvtake with command: {' '.join(cmd_take)}")
         try:
-            rfd, wfd = os.pipe()
-            logger.debug("Pipe created for interprocess communication.")
-            cmd = [
-                "nvchecker",
-                "--logger",
-                "both",
-                "--json-log-fd",
-                str(wfd),
-            ]
-            if args.file:
-                cmd.extend(["-c", args.file])
-                logger.debug(f"Added configuration file argument: {args.file}")
-            if args.keyfile:
-                cmd.extend(["-k", args.keyfile])
-                logger.debug(f"Added keyfile argument: {args.keyfile}")
-            if args.tries:
-                cmd.extend(["-t", str(args.tries)])
-                logger.debug(f"Added tries argument: {args.tries}")
-            if args.failures:
-                cmd.append("--failures")
-                logger.debug("Added failures flag.")
-
-            logger.debug(f"Running nvchecker with command: {' '.join(cmd)}")
-            process = subprocess.Popen(cmd, pass_fds=(wfd,))
-            logger.debug("nvchecker process started.")
-            os.close(wfd)
-            logger.debug("Write-end of the pipe closed.")
-
-            output = os.fdopen(rfd)
-            logger.debug("Read-end of the pipe opened to capture process output.")
-            for o in output:
-                try:
-                    j = json.loads(o)
-                    logger.debug(f"Received JSON output: {j}")
-                    event = j.get("event")
-                    if event == "updated":
-                        update_message = (
-                            "%(name)s: updated from %(old_version)s to %(version)s" % j
-                        )
-                        updates.append(update_message)
-                        logger.debug(f"Update detected: {update_message}")
-                except json.JSONDecodeError as e:
-                    logger.error(f"Error decoding JSON from output line: {o} - {e}")
-            output.close()
-
-            ret = process.wait()
-            logger.debug(f"nvchecker process completed with exit code: {ret}")
-            if ret != 0:
-                raise subprocess.CalledProcessError(ret, cmd)
+            subprocess.run(cmd_take, check=True)
+            logger.debug("nvtake completed successfully.")
         except subprocess.CalledProcessError as e:
-            logger.error(f"Error running nvchecker: {e}")
+            logger.error(f"Error running nvtake: {e}", exc_info=show_tb)
             logger.error(f"Command: {e.cmd}")
             logger.error(f"Return code: {e.returncode}")
-            logger.debug(traceback.format_exc())
-            if args.failures:
-                exit(3)
-            else:
-                exit(1)
-            return
-        except json.JSONDecodeError as e:
-            logger.error(f"Error decoding JSON: {e}")
-            logger.debug(traceback.format_exc())
-            if args.failures:
-                exit(3)
-            else:
-                exit(1)
-            return
+            sys.exit(exit_code)
+        except OSError as e:
+            logger.error(f"Failed to start nvtake: {e}", exc_info=show_tb)
+            sys.exit(exit_code)
 
-        if updates:
-            logger.debug(
-                "Updates found. Sending email notification with update details."
-            )
-            send_mail("\n".join(updates))
-        else:
-            logger.debug("No updates detected; no email will be sent.")
-
-        if args.update:
-            logger.debug("Update flag set. Running nvtake to mark updates as applied.")
-            try:
-                rfd, wfd = os.pipe()
-                logger.debug("Pipe created for nvtake process communication.")
-                cmd_take = [
-                    "nvtake",
-                    "--logger",
-                    "both",
-                    "--json-log-fd",
-                    str(wfd),
-                    "--all",
-                ]
-                if args.file:
-                    cmd_take.extend(["--file", args.file])
-                    logger.debug(
-                        f"Added configuration file argument to nvtake: {args.file}"
-                    )
-                logger.debug(f"Running nvtake with command: {' '.join(cmd_take)}")
-                process_take = subprocess.Popen(cmd_take, pass_fds=(wfd,))
-                logger.debug("nvtake process started.")
-                os.close(wfd)
-                logger.debug("Write-end of the nvtake pipe closed.")
-                ret_take = process_take.wait()
-                logger.debug(f"nvtake process completed with exit code: {ret_take}")
-                if ret_take != 0:
-                    raise subprocess.CalledProcessError(ret_take, cmd_take)
-            except subprocess.CalledProcessError as e:
-                logger.error(f"Error running nvtake: {e}")
-                logger.error(f"Command: {e.cmd}")
-                logger.error(f"Return code: {e.returncode}")
-                logger.debug(traceback.format_exc())
-                if args.failures:
-                    exit(3)
-                else:
-                    exit(1)
-                return
-    else:
-        logger.debug("Test mail mode enabled; sending test email.")
-        send_mail("\nTest fast, fail fast, adjust fast.\nTom Peters")
-
-    logger.debug("Main function execution completed.")
+    logger.debug("Completed nvchecker-email.")
 
 
 if __name__ == "__main__":

@@ -1,28 +1,58 @@
 #!/bin/ash
 # shellcheck shell=dash
+#
+# Wrapper script for crond jobs. Runs nvchecker-email with the default config
+# paths (and optional --update flag) unless overridden via -c.
+#
+# Usage:
+#   cron_run [-c <command>] [-h]
+#
+# Environment:
+#   HOME                Base directory fallback for config files.
+#   NVCHECKER_CONF_DIR  Override directory containing nvchecker.toml and email.toml.
+#   NVCHECKER_UPDATE    Set to "false" to omit --update when running nvchecker-email.
 
-RUN_command='nvchecker-email'
-USAGE=$(printf 'Starts "%s" by default with the expected file paths.\nAlternatively, specify command with "-c [command]"' "$RUN_command")
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
 
-while getopts hc: opt; do 
-	case $opt in
+readonly DEFAULT_COMMAND='nvchecker-email'
+readonly USAGE="Starts \"${DEFAULT_COMMAND}\" by default with the expected file paths.
+Alternatively, specify a command with \"-c <command>\"."
+
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
+
+run_command="${DEFAULT_COMMAND}"
+
+while getopts hc: opt; do
+	case "${opt}" in
 		c)
-			RUN_command="$OPTARG";;
+			run_command="${OPTARG}"
+			;;
 		h)
-			printf 'HELP:\n%s\n' "$USAGE";;
-		\?)
-			printf "\nInvalid option or missing argument\n";
-			printf 'HELP:\n%s\n' "$USAGE";
+			printf 'HELP:\n%s\n' "${USAGE}"
 			exit 0
+			;;
+		\?)
+			printf 'Invalid option or missing argument.\n' >&2
+			printf 'HELP:\n%s\n' "${USAGE}" >&2
+			exit 1
 			;;
 	esac
 done
 
-if [ "$RUN_command" = 'nvchecker-email' ]; then
-	if [ "$NVCHECKER_UPDATE" != 'false' ]; then
-		UPD='--update'
+if [ "${run_command}" = "${DEFAULT_COMMAND}" ]; then
+	conf_dir="${NVCHECKER_CONF_DIR:-${HOME}}"
+	if [ "${NVCHECKER_UPDATE:-}" != 'false' ]; then
+		exec nvchecker-email --file "${conf_dir}/nvchecker.toml" --email "${conf_dir}/email.toml" --update
+	else
+		exec nvchecker-email --file "${conf_dir}/nvchecker.toml" --email "${conf_dir}/email.toml"
 	fi
-	eval "$(command -v nvchecker-email)" --file "$HOME/nvchecker.toml" --email "$HOME/email.toml" "$UPD"
 else
-	eval "$RUN_command"
+	exec sh -c "${run_command}"
 fi
+
+# vim: ts=4 sw=4 noet:
+# kate: space-indent off; indent-width 4; mixed-indent off;
