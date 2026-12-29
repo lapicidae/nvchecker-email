@@ -67,4 +67,4 @@ HEALTHCHECK --interval=20s --timeout=3s \
     CMD ps aux | grep '[s]upercronic' || exit 1
 
 ENTRYPOINT ["/sbin/tini", "--", "/docker-entrypoint"]
-CMD ["supercronic", "/run/nvchk-cron"]
+CMD ["supercronic", "-no-reap", "/run/nvchk-cron"]
