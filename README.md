@@ -33,6 +33,10 @@ This image is published to both [GitHub Container Registry](https://github.com/l
 | `<major>.<minor>`         | Latest release in the minor series (e.g. `1.23`) |
 | `<major>.<minor>.<patch>` | Exact `nvchecker` version (e.g. `1.23.4`)        |
 
+### Supported Architectures
+
+Multi-arch images are published for `linux/amd64`, `linux/arm64`, `linux/arm/v7`, `linux/arm/v6`, and `linux/386`.
+
 ## Getting Started
 
 ### Usage
